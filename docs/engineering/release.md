@@ -13,11 +13,13 @@ That is npm's typosquat filter, not a name collision — `npm view titen` return
 fail at the registry after every local check has passed. The **CLI command is
 still `titen`**, because that comes from `bin`, not from the package name.
 
-**A package version change on protected `main` automatically starts npm preflight.**
-The `release` environment still requires a maintainer to approve npm publication.
-This route does not publish GitHub Releases or GHCR images. For a coordinated
-release, dispatch before the automatic job is approved and cancel the automatic
-run first. A maintainer manually dispatches
+**Only a package version change pushed to protected `main` by the personal
+repository owner publishes automatically to npm after preflight.** The GitHub
+push actor and sender matter, not the commit author. A rerun by someone else
+cannot publish automatically. Bot pushes, organization ownership and other
+contributors require the manual route. No approval pause precedes automatic
+npm publication. For coordinated releases use a non-owner merge to avoid
+starting the npm-only path. A maintainer manually dispatches
 [Release](../../.github/workflows/release.yml) on protected `main`. After
 preflight and environment approval it publishes the verified npm tarball,
 an annotated Git tag and GitHub Release, and the tested GHCR image. It never
@@ -126,11 +128,12 @@ not configure external permissions or prove an artifact is available.
    `v*` tags and releases, but protect tags from updates and deletion.
 2. In **Settings → Environments**, create
    [`release`](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments).
-   Enable **Required reviewers** and designate release maintainers. Restrict
-   deployment to **Selected branches and tags** with just the branch `main`
-   (no tags). Disable administrator bypass and prevent self-review for
-   independent approval. With self-review blocked a second maintainer is
-   required. Preflight checks for reviewers and a `main`-only branch policy.
+   for npm OIDC only, without secrets or required reviewers. Create a second
+   environment `release-review` with **Required reviewers** for the manual
+   gate and GitHub Release and GHCR jobs. Restrict **both** to the selected
+   branch `main` only (no tags). Keep the workflow protected: anyone able to
+   replace it on main can change the owner check. To pause automatic publication,
+   restore required reviewers on `release`.
 3. In npm's **`titen-memory` → Settings → Trusted Publisher**, select
    [GitHub Actions](https://docs.npmjs.com/trusted-publishers/). Enter the
    exact owner and repository from `package.json#repository.url`, workflow
@@ -156,18 +159,18 @@ not configure external permissions or prove an artifact is available.
 2. Merge the reviewed PR. Check CI on that exact `main` commit. Record the
    current good npm dist-tags, GitHub release and GHCR digest for rollback.
    Check that the proposed GHCR version tag is unused.
-3. In **Actions → Release → Run workflow**, select `main`, type the exact
-   package version **without `v`**, and check the publish confirmation.
-   Only this manual event can release. Pushes, PRs, forks and tags cannot.
+3. For an owner merge, follow the automatic npm run and verify npm only.
+   Otherwise, in **Actions → Release → Run workflow**, select `main`, type
+   the exact package version **without `v`**, and check the publish confirmation.
    Runs are serialized; do not start a second run to retry a partial release.
 4. Review preflight, the run SHA, version and generated `notes.md` before
-   approving **`release`**. The read-only job checks the public repository,
+   approving **`release-review`** on manual runs. Preflight checks the public repository,
    branch, package, dated notes, unused version and Git tag. The version must
    advance npm `latest`; an RC must also advance `next` if present. It runs `pnpm test:all`
    (including MCP manifest and catalogue checks), verifies the npm archive and
    [smoke-tests the final image](../deployment/container.md). It retains only
    the package with notes and the image as same-run artifacts for **one day**.
-5. Approve npm first. It verifies the UTC date and `main` head again and
+5. The npm job verifies the UTC date and `main` head again and
    publishes the checked `.tgz` using OIDC with provenance and lifecycle
    scripts disabled. If `main` moved or the day changed, stop and prepare a
    fresh candidate. After npm succeeds, approve the GitHub Release and GHCR
