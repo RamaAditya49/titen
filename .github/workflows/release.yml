@@ -206,9 +206,15 @@ jobs:
             --registry https://registry.npmjs.org --tag "$channel"
 
   github-release:
-    if: github.event_name == 'workflow_dispatch'
-    needs: [preflight, npm]
-    environment: release-review
+    needs: [candidate, preflight, npm]
+    if: >-
+      !cancelled() && needs.npm.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.actor_id == github.repository_owner_id &&
+        github.triggering_actor == github.repository_owner))
+    environment: ${{ github.event_name == 'push' && 'release' || 'release-review' }}
+    env:
+      VERSION: ${{ needs.candidate.outputs.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -233,9 +239,15 @@ jobs:
             --notes-file notes.md "${flags[@]}"
 
   ghcr:
-    if: github.event_name == 'workflow_dispatch'
-    needs: [preflight, npm]
-    environment: release-review
+    needs: [candidate, preflight, npm]
+    if: >-
+      !cancelled() && needs.npm.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.actor_id == github.repository_owner_id &&
+        github.triggering_actor == github.repository_owner))
+    environment: ${{ github.event_name == 'push' && 'release' || 'release-review' }}
+    env:
+      VERSION: ${{ needs.candidate.outputs.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
