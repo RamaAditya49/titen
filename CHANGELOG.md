@@ -26,6 +26,16 @@ The **CLI command is `titen`** regardless; see [Package name](#package-name).
 
 ## [Unreleased]
 
+## [0.10.16] — 2026-12-20
+
+schema 32
+
+### Fixed
+
+- Background indexing backs off during embedding outages without blocking independent work. No migration is required.
+- Memory graph imports preserve insertion order when timestamps tie.
+- The container includes the source importer SDK and locked runtime dependencies.
+
 ### Security
 
 - Updated the dashboard and test toolchain to patched versions of Astro, Vite, `css-what`, `ws` and `semver`. These tools are not runtime dependencies of the published SDK.
