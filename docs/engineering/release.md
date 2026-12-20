@@ -14,14 +14,14 @@ fail at the registry after every local check has passed. The **CLI command is
 still `titen`**, because that comes from `bin`, not from the package name.
 
 **Only a package version change pushed to protected `main` by the personal
-repository owner publishes automatically to npm after preflight.** The GitHub
+repository owner publishes automatically to npm, GitHub Releases and GHCR
+after preflight.** The GitHub
 push actor and sender matter, not the commit author. A rerun by someone else
 cannot publish automatically. Bot pushes, organization ownership and other
-contributors require the manual route. No approval pause precedes automatic
-npm publication. For coordinated releases use a non-owner merge to avoid
-starting the npm-only path. A maintainer manually dispatches
-[Release](../../.github/workflows/release.yml) on protected `main`. After
-preflight and environment approval it publishes the verified npm tarball,
+contributors require the manual route. Owner pushes need no further approval.
+For a manual release, a maintainer dispatches
+[Release](../../.github/workflows/release.yml) on protected `main` and approves
+the review gates. Both routes publish the verified npm tarball,
 an annotated Git tag and GitHub Release, and the tested GHCR image. It never
 deploys a server or website, updates a plugin manager, or publishes to the
 [MCP Registry](../deployment/mcp-registry.md).
@@ -128,9 +128,9 @@ not configure external permissions or prove an artifact is available.
    `v*` tags and releases, but protect tags from updates and deletion.
 2. In **Settings → Environments**, create
    [`release`](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments).
-   for npm OIDC only, without secrets or required reviewers. Create a second
-   environment `release-review` with **Required reviewers** for the manual
-   gate and GitHub Release and GHCR jobs. Restrict **both** to the selected
+   for automatic publication and npm OIDC, without secrets or required
+   reviewers. Create a second environment `release-review` with **Required
+   reviewers** for manual runs only. Restrict **both** to the selected
    branch `main` only (no tags). Keep the workflow protected: anyone able to
    replace it on main can change the owner check. To pause automatic publication,
    restore required reviewers on `release`.
@@ -159,7 +159,7 @@ not configure external permissions or prove an artifact is available.
 2. Merge the reviewed PR. Check CI on that exact `main` commit. Record the
    current good npm dist-tags, GitHub release and GHCR digest for rollback.
    Check that the proposed GHCR version tag is unused.
-3. For an owner merge, follow the automatic npm run and verify npm only.
+3. For an owner merge, follow the automatic run for all three destinations.
    Otherwise, in **Actions → Release → Run workflow**, select `main`, type
    the exact package version **without `v`**, and check the publish confirmation.
    Runs are serialized; do not start a second run to retry a partial release.
@@ -173,8 +173,8 @@ not configure external permissions or prove an artifact is available.
 5. The npm job verifies the UTC date and `main` head again and
    publishes the checked `.tgz` using OIDC with provenance and lifecycle
    scripts disabled. If `main` moved or the day changed, stop and prepare a
-   fresh candidate. After npm succeeds, approve the GitHub Release and GHCR
-   jobs when prompted. They use separate `contents: write` and `packages: write`
+   fresh candidate. After npm succeeds, GitHub Release and GHCR run in parallel.
+   Only manual runs prompt for approval. They use separate `contents: write` and `packages: write`
    tokens. Neither can mint npm tokens. The publishing jobs do not check out
    source, install project dependencies or rebuild the artifacts.
 6. [Verify all three destinations](#after-publishing). The registry listing
@@ -350,7 +350,7 @@ the package allowlist.
   force-move a Git tag. Compare npm's `dist.integrity` with `sha512-` followed
   by `openssl dgst -sha512 -binary titen.tgz | openssl base64 -A` on the run
   artifact. Stop on a mismatch. If an untouched downstream job failed, rerun
-  only that job with fresh approval while its artifact is available and the
+  only that job (with fresh approval for manual runs) while its artifact is available and the
   channel is current. Never rerun a stale job over a newer release.
 - **Partial GitHub or image publication:** inspect the existing tag's peeled
   SHA and the image digest before acting. If the correct annotated tag exists
