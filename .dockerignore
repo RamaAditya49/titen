@@ -1,0 +1,16 @@
+# Only the service source and locked install inputs belong in the build context.
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!src/
+src/**
+!src/sdk.ts
+!src/core/
+src/core/**
+!src/core/*.ts
+!src/runtime/
+src/runtime/**
+!src/runtime/bun/
+src/runtime/bun/**
+!src/runtime/bun/*.ts

@@ -79,7 +79,7 @@ export async function drainIndex(ctx: RequestContext): Promise<Result> {
   }>(
     `SELECT id, record_type, record_id, operation FROM index_outbox
       WHERE org_id = ? AND state = 'pending'
-        AND (lease_expires_at IS NULL OR lease_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        AND (lease_token IS NULL OR lease_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
       ORDER BY CASE WHEN operation = 'delete' THEN 0 ELSE 1 END, created_at, id
       LIMIT ?`,
     [principal.orgId, limitParam],

@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Confirm the exact package.json version on main (without v)
+        required: true
+        type: string
+      publish:
+        description: Publish to npm, GitHub Releases and GHCR after approval
+        required: true
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  preflight:
+    if: inputs.publish && github.ref == 'refs/heads/main' && !github.event.repository.fork && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      date: ${{ steps.candidate.outputs.date }}
+      package: ${{ steps.package.outputs.artifact-id }}
+      image: ${{ steps.image.outputs.artifact-id }}
+    steps:
+      - name: Require protected main and a configured approval gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]
+          # Referencing a nonexistent environment would create it without reviewers.
+          gate="repos/$GITHUB_REPOSITORY/environments/release"
+          gh api "$gate" |
+            jq -e '.deployment_branch_policy.custom_branch_policies and
+              any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length) > 0)'
+          gh api "$gate/deployment-branch-policies" |
+            jq -e '.total_count == 1 and (.branch_policies[0] | .name == "main" and .type == "branch")'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate version, channel, release notes and publication status
+        id: candidate
+        run: |
+          [[ "$VERSION" =~ ^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]
+          jq -e --arg version "$VERSION" --arg repo "git+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+            '.name == "titen-memory" and .version == $version and .repository.url == $repo' package.json
+          date=$(date -u +%F)
+          [[ "$(grep -Fc "## [$VERSION]" CHANGELOG.md)" == 1 ]]
+          grep -Fxq "## [$VERSION] — $date" CHANGELOG.md
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+          mkdir "$RUNNER_TEMP/package"
+          bash scripts/changelog-section.sh "$VERSION" > "$RUNNER_TEMP/package/notes.md"
+          refs=$(git ls-remote --refs origin refs/heads/main "refs/tags/v$VERSION")
+          [[ "$refs" == "$GITHUB_SHA"$'\trefs/heads/main' ]]
+          status=$(curl -sS -o /dev/null -w '%{http_code}' "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION")
+          [[ "$status" == 404 ]]
+          curl -fsS https://registry.npmjs.org/titen-memory |
+            jq -e --arg version "$VERSION" '
+              def rank:
+                split("-rc.") as $v |
+                ($v[0] | split(".") | map(tonumber)) +
+                (if $v[1] then [0, ($v[1] | tonumber)] else [1] end);
+              .["dist-tags"] as $tags |
+              (.versions | has($version) | not) and
+              (($version | rank) > ($tags.latest | rank)) and
+              (if ($version | contains("-rc.")) and $tags.next then
+                 ($version | rank) > ($tags.next | rank)
+               else true end)'
+          printf 'Release **v%s** from `%s` on %s (UTC)\n' "$VERSION" "$GITHUB_SHA" "$date" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/setup
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:all
+      - name: Verify and retain the npm tarball
+        run: TITEN_PACK_OUTPUT="$RUNNER_TEMP/package/titen.tgz" bash scripts/verify-pack.sh
+      - name: Build and smoke-test the release image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:v$VERSION"
+          docker build --platform linux/amd64 --tag "$image" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" .
+          bash scripts/smoke-docker.sh --image "$image"
+          docker save --output "$RUNNER_TEMP/image.tar" "$image"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: package
+        with:
+          name: package-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/package/titen.tgz
+            ${{ runner.temp }}/package/notes.md
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: image
+        with:
+          name: image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image.tar
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 1
+
+  # No checkout, dependency installation or project scripts in publishing jobs.
+  npm:
+    needs: preflight
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.preflight.outputs.package }}
+          merge-multiple: true
+      - name: Recheck the approved commit and publish with npm trusted publishing
+        env:
+          RELEASE_DATE: ${{ needs.preflight.outputs.date }}
+        run: |
+          [[ "$RELEASE_DATE" == "$(date -u +%F)" ]]
+          refs=$(git ls-remote --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main "refs/tags/v$VERSION")
+          [[ "$refs" == "$GITHUB_SHA"$'\trefs/heads/main' ]]
+          tar -xOf titen.tgz package/package.json |
+            jq -e --arg version "$VERSION" --arg repo "git+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" '
+              .name == "titen-memory" and .version == $version and .repository.url == $repo and .publishConfig == null'
+          channel=latest
+          if [[ "$VERSION" == *-rc.* ]]; then channel=next; fi
+          npm publish ./titen.tgz --ignore-scripts --provenance --access public \
+            --registry https://registry.npmjs.org --tag "$channel"
+
+  github-release:
+    needs: [preflight, npm]
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.preflight.outputs.package }}
+          merge-multiple: true
+      - name: Annotate the published commit and release the reviewed notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$VERSION"
+          title="titen-memory $VERSION"
+          object=$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="$tag" \
+            -f message="$title" -f type=commit -f object="$GITHUB_SHA" --jq .sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$object" --silent
+          flags=(--latest)
+          if [[ "$VERSION" == *-rc.* ]]; then flags=(--prerelease --latest=false); fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$title" \
+            --notes-file notes.md "${flags[@]}"
+
+  ghcr:
+    needs: [preflight, npm]
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.preflight.outputs.image }}
+          merge-multiple: true
+      - run: docker load --input image.tar
+      - name: Push the tested image to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKER_CONFIG: ${{ runner.temp }}/docker
+        run: |
+          registry="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker push "$registry:v$VERSION"
+          if [[ "$VERSION" != *-rc.* ]]; then
+            docker tag "$registry:v$VERSION" "$registry:latest"
+            docker push "$registry:latest"
+          fi

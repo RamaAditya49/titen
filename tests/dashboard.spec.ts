@@ -281,7 +281,7 @@ test("separates federation peers from the exchange log", async ({ page }) => {
   await page.route("**/dashboard-api/federation/peers", (route) => route.fulfill({ json: { data: { peers: [{
     peer_id: "peer_primary",
     name: "Primary VPS",
-    endpoint: "https://titen.internal",
+    endpoint: "https://peer.example.test",
     direction: "bidirectional",
     source_org_id: "org_remote",
     status: "active",

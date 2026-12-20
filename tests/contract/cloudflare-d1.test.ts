@@ -22,6 +22,7 @@ import { acquireD1Lane, D1RunDiagnostics } from "./d1-harness";
 import { assertConcurrentWriterDurability, PAYLOADS, WRITERS } from "./durability";
 import { assertEnrichmentContract } from "./enrichment";
 import {
+  assertBackgroundIndexRecovery,
   assertSemanticIndexOwnership,
   assertSemanticIndexWriteRepair,
   assertSemanticReadiness,
@@ -152,6 +153,10 @@ function d1Test(name: string, run: () => void | Promise<void>, timeout = CASE_TI
 
 d1Test("batch writes are atomic on D1", async () => {
   await assertBatchAtomicity(db);
+});
+
+d1Test("D1 backs off failed embeddings without starving independent work", async () => {
+  await assertBackgroundIndexRecovery(db);
 });
 
 d1Test(

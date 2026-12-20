@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, types and runtime tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Lint workflow, docs, schema and public artifacts
+        run: pnpm check:workflow
+      - name: Typecheck maintained sources and historical harnesses
+        run: pnpm typecheck
+      - name: Test the Python client offline
+        run: python3 clients/python/test_titen.py
+      - name: Test local D1, Bun SQLite, vectors, SDK and MCP compatibility
+        run: pnpm test:api
+      - name: Test integrations, migrations and MCP transports
+        run: pnpm test:integration
+      - name: Exercise the dashboard adapter against local Bun SQLite
+        run: pnpm verify:dashboard-live
+
+  browser:
+    name: Dashboard and WebAuthn in Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test
+
+  npm:
+    name: Verify npm tarball
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: bash scripts/verify-pack.sh
+
+  docker:
+    name: Build and smoke-test Docker image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/smoke-docker.sh

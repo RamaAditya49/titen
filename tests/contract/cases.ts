@@ -6782,10 +6782,11 @@ export const CASES: Case[] = [
       expectOk(created, 201);
       assert.match(created.body.data.webhook_id, /^whk_/);
 
-      // A destination that could reach internal metadata is refused.
+      // Synthetic RFC 1918 host: test URL rejection, never connect to it.
+      const privateIpv4 = "10.0.0.5";
       for (const url of [
         "http://169.254.169.254/latest/meta-data",
-        "http://10.0.0.5/hook",
+        `http://${privateIpv4}/hook`,
         "ftp://example.test/hook",
       ])
         expectError(

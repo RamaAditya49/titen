@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createApp } from "../../src/core/app";
 import type { Stmt } from "../../src/core/db";
 import { runMaintenance } from "../../src/core/maintenance";
 import { migrate } from "../../src/core/migrations";
 import { createSqliteDb, openDatabase } from "../../src/runtime/bun/sqlite";
 import { serve } from "../../src/runtime/bun/server";
-import { fakeVectors, provisionWith } from "../contract/harness";
+import { clientVia, fakeVectors, provisionWith } from "../contract/harness";
 
 /**
  * Indexing has to happen on its own.
@@ -204,6 +205,65 @@ test("the queue drains again after new work arrives", async () => {
     vectors.embedCalls() > before,
     "the embedder must have been called again for the new batch",
   );
+});
+
+test("a purge during embedding cooldown survives restart and operator recovery", async () => {
+  const path = join(directory, "recovery.db");
+  let handle = openDatabase(path);
+  try {
+    let db = createSqliteDb(handle);
+    await migrate(db);
+    const { key } = await provisionWith(db, { scopes: ["*"] });
+    const vectors = fakeVectors();
+    const now = new Date("2026-07-31T00:00:00.000Z");
+    const client = clientVia(
+      createApp({ db, vectors, runtime: "bun-sqlite", now: () => now }),
+      "http://titen.test",
+    );
+    const [discard, keep] = await Promise.all(["discard", "keep"].map(async (ref) => {
+      const response = await client.call("POST", "/v1/observations", {
+        key,
+        body: {
+          subject_id: "subject_recovery", kind: "tool_result", consolidate: true,
+          content: `Synthetic recovery record: ${ref}.`, source: { type: "test", ref },
+        },
+      });
+      assert.equal(response.status, 201);
+      return response.body.data;
+    }));
+    vectors.breakEmbedder();
+    const failed = await runMaintenance({ db, vectors, now, deliverWebhooks: false });
+    assert.equal(failed.indexed, 0);
+    assert.equal(vectors.embedCalls(), 1);
+    assert.equal(await pendingCount(db), 2);
+    const purged = await client.call("DELETE", `/v1/observations/${discard.observation_id}`, { key });
+    assert.equal(purged.status, 200);
+
+    handle.close();
+    handle = openDatabase(path);
+    db = createSqliteDb(handle);
+    vectors.restoreEmbedder();
+    const resumed = await runMaintenance({ db, vectors, now, deliverWebhooks: false });
+    assert.deepEqual(resumed.errors, []);
+    assert.equal(vectors.embedCalls(), 1, "restart must not forget the delay");
+    assert.equal(await pendingCount(db), 1, "both deletes can complete during cooldown");
+    const operator = clientVia(
+      createApp({ db, vectors, runtime: "bun-sqlite", now: () => now }),
+      "http://titen.test",
+    );
+    assert.equal((await operator.call("GET", "/readyz")).status, 503);
+    const drained = await operator.call("POST", "/v1/index/drain?limit=1", { key });
+    assert.equal(drained.status, 200);
+    assert.equal(drained.body.data.indexed, 1);
+    assert.equal(drained.body.data.remaining, 0);
+    assert.equal((await operator.call("GET", "/readyz")).status, 200);
+    await runMaintenance({ db, vectors, now: new Date(now.getTime() + 300_000) });
+    assert.equal(vectors.embedCalls(), 2);
+    assert.equal(vectors.metadataFor(discard.claim_id), undefined);
+    assert.ok(vectors.metadataFor(keep.claim_id));
+  } finally {
+    handle.close();
+  }
 });
 
 test("maintenance deletes only one bounded page of expired execution state", async () => {

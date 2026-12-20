@@ -115,22 +115,40 @@ async function recordMaintenance(
   ]);
 }
 
-/** Organizations with queued indexing work, oldest queue first. */
-async function orgsWithPendingIndex(db: Db, limit: number): Promise<string[]> {
-  const rows = await db.all<{ org_id: string }>(
-    `SELECT org_id FROM index_outbox WHERE state = 'pending'
-      AND (lease_expires_at IS NULL OR lease_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-      GROUP BY org_id ORDER BY MIN(created_at) LIMIT ?`,
-    [limit],
+// Look past even a full page of blocked claims. A stored hash is only a
+// candidate for skipping; compare it with canonical SQL below. Don't keep
+// selecting a known mismatch that has already failed embedding.
+const independentIndexCandidate = `(
+  o.operation = 'delete' OR o.record_type <> 'claim' OR
+  NOT EXISTS (SELECT 1 FROM claims c WHERE c.org_id = o.org_id AND c.id = o.record_id
+                AND c.status IN ('active', 'disputed')) OR
+  (o.operation <> 'reconcile' AND o.attempts = 0 AND EXISTS (
+    SELECT 1 FROM semantic_index_records r
+     WHERE r.org_id = o.org_id AND r.record_id = o.record_id
+  ))
+)`;
+
+/** Only organizations with runnable work count against the per-tick limit. */
+async function orgsWithPendingIndex(db: Db, at: string, limit: number) {
+  return db.all<{ org_id: string; cooling: number }>(
+    `WITH deferred AS (
+       SELECT DISTINCT org_id FROM index_outbox
+        WHERE state = 'pending' AND lease_token IS NULL AND lease_expires_at > ?
+     )
+     SELECT o.org_id, d.org_id IS NOT NULL AS cooling
+       FROM index_outbox o LEFT JOIN deferred d ON d.org_id = o.org_id
+      WHERE o.state = 'pending'
+        AND (o.lease_token IS NULL OR o.lease_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        AND (d.org_id IS NULL OR ${independentIndexCandidate})
+      GROUP BY o.org_id ORDER BY MIN(o.created_at), o.org_id LIMIT ?`,
+    [at, limit],
   );
-  return rows.map((row) => row.org_id);
 }
 
 /**
  * Embeds and indexes queued claims for one organization.
  *
- * Rows are marked done only after the index write succeeds, so a model outage
- * leaves them queued for the next tick instead of dropping them.
+ * A model outage leaves unindexed claims queued for a later retry.
  */
 export async function indexPendingForOrg(
   db: Db,
@@ -138,12 +156,17 @@ export async function indexPendingForOrg(
   vectors: VectorCapability,
   limit: number,
   onSemanticLease?: (leaseToken: string) => void,
+  now: () => Date = () => new Date(),
+  cooling = false,
 ): Promise<number> {
   const pending = await db.all<{ id: string; record_type: string; record_id: string; operation: string }>(
-    `SELECT id, record_type, record_id, operation FROM index_outbox
+    `SELECT id, record_type, record_id, operation FROM index_outbox o
       WHERE org_id = ? AND state = 'pending'
-        AND (lease_expires_at IS NULL OR lease_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-      ORDER BY CASE WHEN operation = 'delete' THEN 0 ELSE 1 END, created_at, id
+        AND (lease_token IS NULL OR lease_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ${cooling ? `AND ${independentIndexCandidate}` : ""}
+      ORDER BY CASE WHEN operation = 'delete' THEN 0
+                    ${cooling ? "WHEN record_type <> 'claim' THEN 1" : ""}
+                    ELSE 2 END, created_at, id
       LIMIT ?`,
     [orgId, limit],
   );
@@ -160,8 +183,6 @@ export async function indexPendingForOrg(
     subjectId: string;
     projectId: string | null;
     statementHash: string;
-    operation: string;
-    indexedHash: string | null;
   }[] = [];
   for (const row of pending) {
     if (row.record_type !== "claim") {
@@ -189,18 +210,31 @@ export async function indexPendingForOrg(
     );
     const found = claim[0];
     // A claim superseded or expired since it was queued is no longer retrievable.
-    if (found && (found.status === "active" || found.status === "disputed"))
+    if (!found || (found.status !== "active" && found.status !== "disputed")) {
+      removals.push({ outboxId: row.id, recordId: row.record_id });
+      continue;
+    }
+    const statementHash = await sha256Hex(found.statement);
+    if (row.operation !== "reconcile" && found.indexed_hash === statementHash) {
+      retire.push(row.id);
+    } else if (!cooling) {
       eligible.push({
         outboxId: row.id,
         claimId: row.record_id,
         statement: found.statement,
         subjectId: found.subject_id,
         projectId: found.project_id,
-        statementHash: await sha256Hex(found.statement),
-        operation: row.operation,
-        indexedHash: found.indexed_hash,
+        statementHash,
       });
-    else removals.push({ outboxId: row.id, recordId: row.record_id });
+    }
+  }
+
+  // No external dependency can prevent completion of already-indexed claims
+  // or non-claim rows. Only retire work that this pass actually acquired.
+  if (retire.length > 0) {
+    const lease = await claimSemanticIndexWork(db, retire);
+    if (lease.ids.length > 0) onSemanticLease?.(lease.token);
+    await completeSemanticIndexWork(db, lease.ids, false, lease.token);
   }
 
   const removalLease = await claimSemanticIndexWork(
@@ -260,19 +294,16 @@ export async function indexPendingForOrg(
     );
   }
 
+  if (eligible.length === 0) return 0;
   let indexed = 0;
-  const unchanged = eligible.filter(
-    (entry) => entry.operation !== "reconcile" && entry.indexedHash === entry.statementHash,
-  );
-  retire.push(...unchanged.map((entry) => entry.outboxId));
-  const needsIndex = eligible.filter((entry) => !unchanged.includes(entry));
   const eligibleLease = await claimSemanticIndexWork(
     db,
-    needsIndex.map((entry) => entry.outboxId),
+    eligible.map((entry) => entry.outboxId),
+    now().toISOString(),
   );
   if (eligibleLease.ids.length > 0) onSemanticLease?.(eligibleLease.token);
   const ownedEligibleIds = new Set(eligibleLease.ids);
-  const ownedEligible = needsIndex.filter((entry) => ownedEligibleIds.has(entry.outboxId));
+  const ownedEligible = eligible.filter((entry) => ownedEligibleIds.has(entry.outboxId));
   if (ownedEligible.length > 0) {
     let embeddings: Float32Array[];
     try {
@@ -288,6 +319,7 @@ export async function indexPendingForOrg(
         eligibleLease.acquiredAt,
         ownedEligible.map((entry) => entry.outboxId),
         eligibleLease.token,
+        now().toISOString(),
       );
       throw error;
     }
@@ -361,10 +393,6 @@ export async function indexPendingForOrg(
       new Date().toISOString(),
     );
   }
-
-  const retireLease = await claimSemanticIndexWork(db, retire);
-  if (retireLease.ids.length > 0) onSemanticLease?.(retireLease.token);
-  await completeSemanticIndexWork(db, retireLease.ids, false, retireLease.token);
 
   return indexed;
 }
@@ -503,7 +531,8 @@ export async function runMaintenance(options: {
 
   if (options.vectors) {
     try {
-      for (const orgId of await orgsWithPendingIndex(options.db, 20)) {
+      const orgs = await orgsWithPendingIndex(options.db, maintenanceNow.toISOString(), 20);
+      for (const { org_id: orgId, cooling } of orgs) {
         try {
           result.indexed += await indexPendingForOrg(
             options.db,
@@ -511,8 +540,10 @@ export async function runMaintenance(options: {
             options.vectors,
             limit,
             options.onSemanticLease,
+            sourceNow,
+            Boolean(cooling),
           );
-        } catch (error) {
+        } catch {
           // Named by organization, without the message, which can carry content.
           result.errors.push(`index:${orgId.slice(0, 12)}`);
         }

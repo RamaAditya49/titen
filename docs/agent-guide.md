@@ -358,10 +358,10 @@ one set the command throws rather than guessing which store you meant.
 
 The [host distribution guide](./agent-plugins.md) covers the shipped Codex,
 Claude Code/ZCode/OpenClaw, Cursor, Hermes, Pi, OpenCode, Windsurf, and TRAE
-artifacts. Current repository artifacts reuse these entry points and the same
-ten-tool `titen_*` boundary; the server additionally answers the nine
-`@modelcontextprotocol/server-memory` compatibility names, so `tools/list`
-returns nineteen. Launch MCP with `titen mcp`, `npx -y titen-memory mcp`, or
+artifacts. For OMP, see [Oh My Pi configuration and live identity checks](./architecture/agent-integration.md#omp-oh-my-pi).
+The [MCP inventory](./reference/api.md#mcp-surface) lists all native `titen_*`
+and `@modelcontextprotocol/server-memory` compatibility tools returned by
+`tools/list`. Launch MCP with `titen mcp`, `npx -y titen-memory mcp`, or
 `bunx titen-memory mcp` from `PATH`. An absolute bun or node path is only a fallback.
 
 ### Codex reference plugin
@@ -404,11 +404,8 @@ default_tools_approval_mode = "writes"
 Start a new Codex thread after installation and invoke `$titen-memory`. The
 plugin contains no endpoint, credential, hook, proxy, or duplicate memory logic.
 
-Tools: `titen_project_resolve`, `titen_remember`, `titen_consolidate`,
-`titen_compile`, `titen_feedback`, `titen_checkpoint_save`,
-`titen_checkpoint_get`, `titen_lease_acquire`, `titen_handoff`.
-
-Protocol notes, verified against a real handshake:
+Start with `titen_whoami` before using any write-capable tool.
+[Verify the handshake, catalog and authorization](./reference/api.md#verify-a-connection):
 
 - the response body is the JSON-RPC object itself, with no wrapper;
 - `initialize` echoes your `protocolVersion` when it is one of `2025-11-25`,

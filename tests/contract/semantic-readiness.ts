@@ -9,7 +9,126 @@ import {
   recordSemanticDependencyFailure,
   SEMANTIC_INDEX_LEASE_MS,
 } from "../../src/core/vectors";
+import { outboxStatement } from "../../src/core/writes";
 import { clientVia, fakeVectors, provisionWith } from "./harness";
+
+/** Exercise both a mixed Bun-sized page and one-row Worker passes, without sleeping. */
+export async function assertBackgroundIndexRecovery(db: Db) {
+  const org = "org_index_delay";
+  const other = "org_index_peer";
+  const base = Date.parse("2026-07-31T00:00:00.000Z");
+  const at = (seconds: number) => new Date(base + seconds * 1000);
+  const vectors = fakeVectors();
+  let clock = -30;
+  const tick = (seconds: number, limit = 1) => {
+    clock = seconds;
+    return runMaintenance({ db, vectors, limit, now: at(clock), deliverWebhooks: false });
+  };
+  const enqueue = (record: string, second: number, type = "claim", operation = "upsert") =>
+    outboxStatement(org, type, record, operation, at(second).toISOString());
+  const pending = () => db.all<{ record_id: string; attempts: number }>(
+    `SELECT record_id, attempts FROM index_outbox
+      WHERE org_id = ? AND state = 'pending' ORDER BY record_id`, [org],
+  );
+
+  try {
+    await db.batch([
+      ...[org, other].map((id) => ({
+        sql: `INSERT INTO organizations (id, name, created_at) VALUES (?, ?, ?)`,
+        params: [id, id, at(-60).toISOString()],
+      })),
+      ...["cached", "old", "new", "peer"].map((name) => ({
+        sql: `INSERT INTO claims
+                (id, org_id, subject_id, actor_id, kind, statement, confidence,
+                 trust, visibility, status, version, valid_from, created_at)
+              VALUES (?, ?, 'subject', 'agent', 'semantic_fact', ?, 1,
+                      'verified', 'private', 'active', 1, ?, ?)`,
+        params: [`clm_delay_${name}`, name === "peer" ? other : org, name,
+          at(-60).toISOString(), at(-60).toISOString()],
+      })),
+      enqueue("clm_delay_cached", -60),
+    ]);
+    assert.equal((await tick(-30)).indexed, 1);
+    await db.batch([
+      // A stale hash is not proof of indexing, even in a one-row pass.
+      {
+        sql: `INSERT INTO semantic_index_records (org_id, record_id, statement_hash, indexed_at)
+              SELECT org_id, 'clm_delay_old', statement_hash, indexed_at
+                FROM semantic_index_records WHERE org_id = ? AND record_id = 'clm_delay_cached'`,
+        params: [org],
+      },
+      enqueue("clm_delay_old", 0),
+      enqueue("clm_delay_cached", 0),
+      enqueue("obs_delay_free", 0, "observation"),
+      enqueue("obs_delay_owned", 0, "observation"),
+    ]);
+    const [leased] = await db.all<{ id: string }>(
+      `SELECT id FROM index_outbox WHERE org_id = ? AND record_id = 'obs_delay_owned'`, [org],
+    );
+    const lease = await claimSemanticIndexWork(db, [leased!.id]);
+
+    const embed = vectors.embedder.embed.bind(vectors.embedder);
+    const failedAt: number[] = [];
+    vectors.embedder.embed = async (texts) => {
+      if (texts.includes("peer")) {
+        assert.deepEqual(texts, ["peer"]);
+        return embed(texts);
+      }
+      if (clock < 750) {
+        failedAt.push(clock);
+        throw new Error("synthetic embedding outage");
+      }
+      return embed(texts);
+    };
+    const failed = await tick(0, 10);
+    assert.deepEqual(failed.errors, [`index:${org.slice(0, 12)}`]);
+    assert.equal(failed.indexed, 0);
+    assert.equal(vectors.metadataFor("clm_delay_old"), undefined);
+    const mixed = [
+      { record_id: "clm_delay_old", attempts: 1 },
+      { record_id: "obs_delay_owned", attempts: 0 },
+    ];
+    assert.deepEqual(await pending(), mixed);
+
+    vectors.setScore("clm_delay_gone", 1, { org_id: org });
+    await db.batch([
+      enqueue("clm_delay_new", 1),
+      enqueue("obs_delay_late", 2, "observation"),
+      enqueue("clm_delay_gone", 3, "claim", "delete"),
+      outboxStatement(other, "claim", "clm_delay_peer", "upsert", at(4).toISOString()),
+    ]);
+    await tick(15);
+    assert.equal(vectors.metadataFor("clm_delay_gone"), undefined, "deletes go first");
+    assert.equal(vectors.metadataFor("clm_delay_peer")?.org_id, other);
+    await tick(16);
+    assert.deepEqual(await pending(), [{ record_id: "clm_delay_new", attempts: 0 }, ...mixed]);
+    // Default 15s timer: five calls across 50 regular ticks, plus an early pass.
+    for (let second = 30; second < 750; second += 15) await tick(second);
+    const oldest = await db.all<{ created_at: string }>(
+      `SELECT MIN(created_at) AS created_at FROM index_outbox
+        WHERE org_id = ? AND state = 'pending' AND record_type = 'claim'`, [org],
+    );
+    assert.equal(at(735).getTime() - Date.parse(oldest[0]!.created_at), 735_000);
+    assert.deepEqual(failedAt, [0, 30, 90, 210, 450]);
+    assert.equal(vectors.metadataFor("clm_delay_old"), undefined);
+    assert.equal((await tick(750)).indexed, 1);
+    assert.equal(vectors.metadataFor("clm_delay_old")?.org_id, org);
+    assert.equal((await tick(765)).indexed, 1);
+    assert.equal(vectors.metadataFor("clm_delay_new")?.org_id, org);
+    assert.equal(vectors.metadataFor("clm_delay_gone"), undefined);
+    assert.equal(vectors.metadataFor("clm_delay_peer")?.org_id, other);
+    assert.deepEqual(await pending(), [{ record_id: "obs_delay_owned", attempts: 0 }]);
+    assert.deepEqual(await completeSemanticIndexWork(db, lease.ids, false, lease.token), lease.ids);
+    assert.deepEqual(await pending(), []);
+  } finally {
+    await db.batch([
+      ...["index_outbox", "semantic_index_records", "claims"].map((table) => ({
+        sql: `DELETE FROM ${table} WHERE org_id IN (?, ?)`, params: [org, other],
+      })),
+      { sql: `DELETE FROM organizations WHERE id IN (?, ?)`, params: [org, other] },
+    ]);
+  }
+}
 
 const readyWith = (db: Db, runtime: string, vectors?: ReturnType<typeof fakeVectors>) =>
   clientVia(
