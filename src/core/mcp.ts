@@ -223,7 +223,7 @@ function domainContext(
   idempotencyKey?: unknown,
 ): RequestContext {
   const raw = JSON.stringify(body);
-  const url = new URL(path, "http://titen.local");
+  const url = new URL(path, "http://titen.invalid");
   const headers = new Headers({ "content-type": "application/json" });
   if (typeof idempotencyKey === "string" && idempotencyKey.trim())
     headers.set("idempotency-key", idempotencyKey);
@@ -565,6 +565,7 @@ interface CompatStore {
  */
 async function loadCompatStore(ctx: RequestContext): Promise<CompatStore> {
   const principal = ctx.principal!;
+  // For same-millisecond appends, rowids preserve insertion order; observation IDs do not.
   const rows = await ctx.app.db.all<{
     id: string;
     agent_id: string | null;
@@ -577,7 +578,7 @@ async function loadCompatStore(ctx: RequestContext): Promise<CompatStore> {
       WHERE o.org_id = ? AND o.subject_id = ? AND o.source_type = ?
         AND o.source_ref IN (?, ?, ?)
         AND ${recordAccessSql("o")}
-      ORDER BY o.ingested_at, o.id`,
+      ORDER BY o.ingested_at, o.rowid`,
     [
       principal.orgId,
       COMPAT_SUBJECT,

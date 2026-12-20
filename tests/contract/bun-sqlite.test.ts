@@ -9,6 +9,7 @@ import "./agent-ergonomics";
 import { clientVia, provisionWith, revokeWith, TEST_SECRET_CIPHER, TEST_WEBHOOK_SECURITY, type Fixture } from "./harness";
 import { assertEnrichmentContract } from "./enrichment";
 import {
+  assertBackgroundIndexRecovery,
   assertSemanticIndexOwnership,
   assertSemanticIndexWriteRepair,
   assertSemanticReadiness,
@@ -66,6 +67,10 @@ afterAll(async () => {
 
 test("batch writes are atomic on bun:sqlite", async () => {
   await assertBatchAtomicity(db);
+});
+
+test("bun:sqlite backs off failed embeddings without starving independent work", async () => {
+  await assertBackgroundIndexRecovery(db);
 });
 
 test("bun:sqlite semantic readiness persists and compares its fingerprint locally", async () => {

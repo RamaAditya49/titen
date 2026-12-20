@@ -39,8 +39,10 @@ load-bearing, not incidental — it is what lets the same kernel run on
 
 ## Publishing to npm
 
-Releases are **manual, from a maintainer's machine — never a GitHub Action**.
-The full procedure is [`docs/engineering/release.md`](./docs/engineering/release.md).
+Releases require **manual dispatch on protected `main` and environment
+approval**. The [release workflow](./.github/workflows/release.yml) publishes
+the verified archive via npm trusted publishing, not a local login or token.
+Follow [`docs/engineering/release.md`](./docs/engineering/release.md).
 Two facts that will bite an agent editing `package.json`:
 
 - `files` is an allowlist that overrides `.gitignore`, which is the only reason
@@ -53,7 +55,7 @@ Two facts that will bite an agent editing `package.json`:
 Run `bash scripts/verify-pack.sh` after touching `package.json`, `src/sdk.ts`,
 or anything under `src/runtime/bun/`. It installs the real tarball into a
 throwaway directory and fails if the CLI, the server, or the Node SDK import
-breaks. `npm publish` cannot be undone after 72 hours; the script can.
+breaks. A published version number can never be reused.
 
 ## Claims discipline
 

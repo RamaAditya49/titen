@@ -6,7 +6,7 @@ const migrations = readFileSync(new URL("../src/core/migrations.ts", import.meta
 const versions = [...migrations.matchAll(/^\s*version:\s*(\d+),/gm)].map((match) => Number(match[1]));
 const schema = Math.max(...versions);
 const changelog = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
-const released = [...changelog.matchAll(/^## \[(\d+\.\d+\.\d+)\]/gm)].map((match) => match[1]);
+const released = [...changelog.matchAll(/^## \[(\d+\.\d+\.\d+(?:-rc\.[1-9]\d*)?)\]/gm)].map((match) => match[1]);
 const heading = released.includes(pkg.version) ? `## [${pkg.version}]` : "## [Unreleased]";
 const section = changelog.split(heading)[1]?.split(/^## \[/m)[0] ?? "";
 if (!section.includes(`schema ${schema}`)) {

@@ -22,7 +22,7 @@ import {
 import { createHttpEmbedder } from "../../src/runtime/bun/vectors";
 import { createSqliteDb, openDatabase } from "../../src/runtime/bun/sqlite";
 import { createWorkersAiEmbedder } from "../../src/runtime/cloudflare/vectors";
-import { clientVia, provisionWith } from "../contract/harness";
+import { clientVia, fakeVectors, provisionWith } from "../contract/harness";
 
 const dimensions = 4;
 const dense = () => [1, 0, 0, 0];
@@ -431,15 +431,17 @@ for (const adapter of consumers)
     };
     let vectorWrites = 0;
     let vectorQueries = 0;
+    const index = fakeVectors().store;
     const store: VectorStore = {
-      async upsert() {
+      ...index,
+      async upsert(records) {
         vectorWrites += 1;
+        await index.upsert(records);
       },
-      async query() {
+      async query(vector, options) {
         vectorQueries += 1;
-        return [];
+        return index.query(vector, options);
       },
-      async remove() {},
     };
 
     try {
@@ -532,7 +534,10 @@ for (const adapter of consumers)
       });
       assert.equal(background.indexed, 0);
       assert.deepEqual(background.errors, [`index:${provisioned.orgId.slice(0, 12)}`]);
-      assert.equal(await pending(), before);
+      assert.deepEqual(
+        await db.all(`SELECT record_type, record_id FROM index_outbox WHERE state = 'pending'`),
+        [{ record_type: "claim", record_id: claimId }],
+      );
       assert.equal(vectorWrites, 0);
       const notReady = await client.call("GET", "/readyz");
       assert.equal(notReady.status, 503);
@@ -559,9 +564,27 @@ for (const adapter of consumers)
         now: new Date("2026-07-31T00:01:00.000Z"),
         deliverWebhooks: false,
       });
-      assert.ok(recovered.indexed > 0);
+      assert.equal(recovered.indexed, 1);
       assert.deepEqual(recovered.errors, []);
+      assert.equal(await pending(), 0);
+      assert.equal(vectorWrites, 1);
       assert.equal((await client.call("GET", "/readyz")).status, 200);
+      const verified = await client.call("POST", "/v1/index/verify?limit=1", {
+        key: provisioned.key,
+      });
+      assert.equal(verified.status, 200);
+      assert.equal(verified.body.data.present, 1);
+      assert.equal(verified.body.data.repairs_queued, 0);
+      const recalled = await client.call("POST", "/v1/context/compile", {
+        key: provisioned.key,
+        body: { subject_id: subjectId, task: "unrelated-token", max_tokens: 900 },
+      });
+      assert.equal(recalled.status, 200);
+      assert.equal(recalled.body.meta.degraded.vector, "used");
+      assert.equal(vectorQueries, 1);
+      assert.ok(recalled.body.data.items.some(
+        (item: { claim_id: string }) => item.claim_id === claimId,
+      ));
     } finally {
       await close();
       handle.close();

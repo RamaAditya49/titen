@@ -181,7 +181,7 @@ FTS-only, or all six are set and valid.
 | `TITEN_EMBED_MIN_COSINE` | **none** | finite number in `[-1, 1]` | `configured_error` |
 | `TITEN_EMBED_API_KEY` | none | provider bearer token | no error by itself, but defining it opts the group in |
 
-`configured_error` is fail-closed, not degraded: `/readyz` answers `503` with
+An invalid embedding tuple fails readiness: `/readyz` answers `503` with
 `checks.semantic_index: "embedding_configuration_invalid"` and
 `capabilities.vector: "configured_error"`, and no vector query runs. With no
 `TITEN_EMBED_*` variable set at all, the same probe answers `200` with
@@ -362,6 +362,112 @@ ready FTS-only deployment. Once the tuple is present, `sqlite-vec@0.1.9`, a
 writable vector database, and the expected `vec_claims` schema are required;
 failure is `503 NOT_READY`, never a silent fallback.
 
+### Diagnose and recover semantic retrieval
+
+**Check four signals separately.** A live process, a ready service, a caught-up
+index and a useful result are different observations. Start with read-only
+checks; do not send real memory or credentials to a diagnostic service.
+
+```bash
+base=http://127.0.0.1:8787
+curl -sS -w '\nHTTP %{http_code}\n' "$base/healthz"
+curl -sS -w '\nHTTP %{http_code}\n' "$base/readyz"
+```
+
+`/healthz` checks the process. `/readyz` checks local state, **not** the
+provider over the network. Read `checks` and `capabilities` under `data` on
+`200`, or `meta` on `503 NOT_READY`. Fix failed SQL, migrations or signing
+secrets first. With those and the other readiness checks healthy:
+
+| `checks.semantic_index` | HTTP | What to check |
+| --- | --- | --- |
+| `disabled` | 200 | No embedding tuple. Expect FTS only; do not drain an unconfigured index. |
+| `index_projection_pending` | 200 | Active or disputed claims await indexing. Check age and progress, not just row count. |
+| `ok` | 200 | No recorded failure or pending claim projection; this is not a live query probe. |
+| `embedding_dependency_unavailable` | 503 | An indexing attempt failed to embed. Check service reachability, permission, model, dimensions and output format. |
+| `vector_dependency_unavailable` | 503 | An index write or removal failed. Check the vector database, writable volume, free space and extension. |
+| `semantic_dependencies_unavailable` | 503 | Both failures were recorded. Investigate both dependencies. |
+| `embedding_configuration_invalid`, `vector_initialization_failed`, `index_fingerprint_mismatch` | 503 | Correct configuration or storage first. A changed fingerprint requires a planned [reindex](#explicit-semantic-reindex), not repeated drain calls. |
+
+As a database operator, set `DB` to the canonical SQLite path. Compare these
+read-only aggregates across maintenance intervals. They cover the **whole
+database**, whereas an API drain is scoped to its organization.
+
+```bash
+sqlite3 -readonly -header "$DB" <<'SQL'
+SELECT last_attempt_at, last_success_at, last_error_at, expected_interval_ms
+  FROM maintenance_state WHERE id = 'background';
+SELECT embedder_failure_at, vector_store_failure_at
+  FROM semantic_index_metadata WHERE id = 'claims';
+SELECT record_type, operation, count(*) AS pending,
+       unixepoch('now') - unixepoch(min(created_at)) AS oldest_seconds,
+       max(attempts) AS max_attempts
+  FROM index_outbox WHERE state = 'pending' GROUP BY record_type, operation;
+SQL
+```
+
+`capabilities.background_repair: "stale"` alone does not fail readiness or
+prove the timer stopped. Evidence can be missing, old, unreadable or from a
+failed pass. If `last_attempt_at` advances, check errors across indexing,
+enrichment and delivery. A later clean pass can restore `enabled` even
+while embedding retries are waiting. `disabled` means no configured
+scheduler. See [automatic indexing](#indexing-runs-itself).
+
+**Restore the failing dependency before retrying.** Keep the original model
+fingerprint for outage recovery. A model probe makes a provider call and
+writes audit metadata; even a successful probe does not repair the index.
+Never delete outbox rows, clear failure timestamps or break a live lease.
+
+1. Let maintenance retry or make **one bounded write** with an
+   `index:write` key supplied as `TITEN_INDEX_KEY` by your secret manager.
+   With shell tracing off, the header below travels over stdin, not argv:
+
+   ```bash
+   index_post() {
+     printf 'Authorization: Bearer %s\n' "${TITEN_INDEX_KEY:?}" |
+       curl -sS --header @- -X POST -w '\nHTTP %{http_code}\n' "$base/v1/index/$1"
+   }
+   index_post 'drain?limit=10'
+   ```
+
+   Stop on `503 UNAVAILABLE`; inspect `meta.dependency` and `meta.retryable`.
+   `meta.pending` is the selected batch size, not total depth. On success
+   compare `data.indexed`, `removed`, `skipped`, `remaining` and the oldest
+   pending age. Allow active leases to finish. Watch previously failed work
+   complete, not just new arrivals; another organization's pending retries
+   can keep readiness red.
+
+2. On stores supporting presence checks, run `index_post 'verify?limit=50'`
+   (**also a write**). Follow `data.next_after` as the URL-encoded `after`
+   parameter until null. `missing` IDs can queue `repairs_queued` reconcile
+   work. Drain small batches and verify again. Presence alone does not
+   establish freshness or ranking quality.
+
+3. Recheck `/readyz` and require `200` with `checks.semantic_index: "ok"`
+   for a recovered semantic deployment. A query or deletion cannot prove
+   embedder recovery; a previously failed eligible write must successfully
+   embed and upsert. If markers persist, investigate unresolved work
+   rather than resetting them.
+
+4. Run a **fresh compile** (records a context run) in an isolated synthetic
+   project. Use a known eligible claim and compare a literal query with a
+   calibrated paraphrase sharing no indexed terms, using the same actor,
+   subject, project and budget. During an outage the literal query can still
+   return items with HTTP `200`, `meta.degraded.lexical: "used"`,
+   `semantic: false` and `vector: "error"`. After recovery expect
+   `semantic: true`, `vector: "used"` and the expected claim ID on the paraphrase.
+   `true` without the expected hit proves only that the query ran. Inspect
+   flags and counts, not raw payloads, embeddings or provider responses.
+
+**Extraction is separate.** `checks.enrichment_jobs.state` can report
+`backlog` or `terminal_error` without changing the HTTP status. Inspect
+`titen jobs list --db "$DB" --status terminal_error` locally. The list
+includes all failed jobs; only unacknowledged `provider_unavailable`,
+`provider_rejected` and `provider_protocol` failures set that diagnostic.
+Correct the provider first and consider a targeted retry of the affected job
+only. `unsafe_output` is a safety rejection, not downtime. Do not replay
+rejected output, purge jobs or acknowledge a batch just to clear an alert.
+
 ### Explicit semantic reindex
 
 Migration 13 binds the claim-vector projection to provider, model, immutable
@@ -371,10 +477,8 @@ fingerprint or any change fails readiness. Titen never rewrites this metadata or
 deletes vectors automatically.
 
 Migration 14 records only safe embedder/vector-store failure timestamps in
-semantic metadata. That local evidence fails `/readyz` without probing either
-dependency until a later complete embed/upsert proves recovery. After repairing
-an outage, drain eligible upsert work, require `/readyz`, then perform a semantic
-query smoke.
+semantic metadata. For an outage use the [recovery steps above](#diagnose-and-recover-semantic-retrieval),
+not a projection reset.
 
 Migration 16 adds nullable ownership and expiry fields to the rebuildable index
 outbox. Manual and background drains use the SQLite clock for conditional
@@ -466,6 +570,16 @@ vector retrieval to work.
 ```
 TITEN_MAINTENANCE_INTERVAL_MS=15000   # default; 0 disables the timer
 ```
+
+If embedding fails, the affected organization's automatic indexing retries on
+the first eligible pass after 30 seconds, then 1, 2, 4 and at most 5 minutes
+for repeated failures of the same work. The delay survives a restart. Deletes
+still take priority, and non-claim rows and already-indexed statements can
+finish without calling the embedder. Other organizations keep their own
+schedule. After fixing the provider, wait for the next retry or use a bounded
+`POST /v1/index/drain` with `index:write`. This bypasses the delay, not an
+active lease. A successful timer pass during the delay does not prove that
+semantic retrieval has recovered.
 
 Set it to `0` only when an external scheduler owns the work, and then drive it
 yourself:
@@ -753,8 +867,7 @@ code.
 
 The implementation remains opt-in and is not production-activated until the
 locked multilingual evaluation and real VPS, Cloudflare Paid D1, and local
-computer smokes are recorded. Repository verification is manual/local. GitHub
-Actions remains disabled so the repository incurs no hosted automation cost.
+computer smokes are recorded. Repository CI does not verify your deployment.
 
 The approved `benchmark-host` reboot validation is complete: the boot ID changed,
 the rootless user service auto-started with `NRestarts=0`, canonical counts and

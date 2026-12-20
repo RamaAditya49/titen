@@ -329,10 +329,15 @@ export interface SemanticIndexWrite {
   repairId: string;
 }
 
-/** Atomically fence rebuildable index work before any provider call. */
+/**
+ * Active owners are always fenced by the database clock. A released row with
+ * a future expiry is an automatic retry delay, not an owner: operator drains
+ * and work that no longer needs embedding may acquire it immediately.
+ */
 export async function claimSemanticIndexWork(
   db: Db,
   outboxIds: string[],
+  automaticEmbeddingAt?: string,
 ): Promise<SemanticIndexLease> {
   const ids = [...new Set(outboxIds)];
   if (ids.length === 0)
@@ -340,15 +345,18 @@ export async function claimSemanticIndexWork(
   const token = newId("idxlease");
   const claimed: string[] = [];
   const expiries: string[] = [];
-  for (const group of chunk(ids, MAX_BOUND_PARAMS - 1)) {
+  for (const group of chunk(ids, MAX_BOUND_PARAMS - 2)) {
     await db.batch([{
       sql: `UPDATE index_outbox
                SET lease_token = ?,
                    lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+${SEMANTIC_INDEX_LEASE_MS / 1000} seconds')
              WHERE state = 'pending'
-               AND (lease_expires_at IS NULL OR lease_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+               AND CASE WHEN lease_token IS NULL
+                     THEN COALESCE(lease_expires_at <= ?, 1)
+                     ELSE lease_expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                   END
                AND id IN (${group.map(() => "?").join(", ")})`,
-      params: [token, ...group],
+      params: [token, automaticEmbeddingAt ?? null, ...group],
     }]);
     const rows = await db.all<{ id: string; lease_expires_at: string }>(
       `SELECT id, lease_expires_at FROM index_outbox
@@ -573,12 +581,16 @@ export async function recordSemanticDependencyFailure(
   at: string,
   outboxIds: string[],
   leaseToken: string,
+  automaticEmbeddingFailedAt?: string,
 ): Promise<void> {
   const ids = [...new Set(outboxIds)];
   if (ids.length === 0) return;
   const column = dependency === "embedder"
     ? "embedder_failure_at"
     : "vector_store_failure_at";
+  // Delay automatic embedding only: 30s, 60s, 120s, 240s, then 5m.
+  // SQLite evaluates attempts before incrementing it. A NULL base leaves
+  // operator failures and vector-store repairs immediately retryable.
   for (const group of chunk(ids, MAX_BOUND_PARAMS - 2)) {
     await db.batch([
       {
@@ -593,10 +605,12 @@ export async function recordSemanticDependencyFailure(
       {
         sql: `UPDATE index_outbox
                  SET attempts = attempts + 1,
-                     lease_token = NULL, lease_expires_at = NULL
+                     lease_token = NULL,
+                     lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', ?,
+                       '+' || MIN(300, 30 << MIN(attempts, 4)) || ' seconds')
                WHERE state = 'pending' AND lease_token = ?
                  AND id IN (${group.map(() => "?").join(", ")})`,
-        params: [leaseToken, ...group],
+        params: [automaticEmbeddingFailedAt ?? null, leaseToken, ...group],
       },
     ]);
   }

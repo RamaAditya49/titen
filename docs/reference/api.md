@@ -581,8 +581,8 @@ output hash cannot change. The one exception is `titen jobs retry`: it returns a
 failed job to `pending` and clears the output hash, so the next run can record a
 new output. A job whose first run fails with `unsafe_output` returns to
 `pending` one time and records no output hash; a second `unsafe_output` failure
-is terminal and records its hash. `GET /readyz` reports `enrichment_jobs:
-terminal_error` only while an unacknowledged failed job has the class
+is terminal and records its hash. `GET /readyz` reports
+`checks.enrichment_jobs.state: "terminal_error"` only while an unacknowledged failed job has the class
 `provider_unavailable`, `provider_rejected`, or `provider_protocol`; the failed
 classes `unsafe_output`, `invalid_output`, and `source_changed` leave readiness
 unchanged. Imported
@@ -722,12 +722,16 @@ recall device inside the MATCH only: `meta.query_terms_used` and
 `meta.dropped_query_terms` still count the caller's own terms, claim eligibility
 still comes from `valid_from`/`valid_to`, and there is no temporal ranking term.
 
-`meta.degraded.reason` states why `semantic` is true or false. `semantic` is
-true only when the vector query ran. `vector` and `embedding` remain the
-capability fields. `meta.consistent_as_of` is the compile read time.
-`meta.read_your_writes` is `sql_fts`: a claim committed before that timestamp
-is visible to the next compile on the same database. Vector hits follow the
-index and can lag; `meta.degraded.vector` says whether that query ran.
+`meta.degraded.semantic` is **true on a successful vector query**, even
+with zero hits. `vector` is `used` on success, `error` on a failed attempt,
+or the startup state (`disabled` or `configured_error`) when no vector
+capability is available. `embedding` describes startup configuration, not
+provider reachability. Check `reason` for context. A `200` with items can
+come entirely from authorized lexical hits during an outage.
+`meta.consistent_as_of` is the compile read time. `meta.read_your_writes`
+is `sql_fts`: a claim committed before that timestamp is visible to the next
+compile on the same database. Vector hits follow the index and can lag.
+See [diagnosis and recovery](../deployment/vps.md#diagnose-and-recover-semantic-retrieval).
 
 Optional `tz` (IANA name) or the server setting `TITEN_DISPLAY_TIMEZONE` adds
 parallel `*_local` fields such as `as_of_local`. UTC fields stay unchanged.
@@ -783,8 +787,9 @@ Drain a bounded batch of pending indexing outbox rows into the configured vector
 store. If embedding or vector-store upsert is unavailable, the response is
 `503 UNAVAILABLE`; safe metadata includes `dependency` (`embedder` or
 `vector_store`), `retryable: true`, and `pending`, the number of rows selected
-by the bounded request. No selected outbox row advances on either dependency
-failure. Before either an upsert or removal, Titen persists canonical
+by the bounded request, not the queue depth. Failed work stays pending;
+independent work may already have completed. Before either an upsert or
+removal, Titen persists canonical
 reconciliation alongside the source row. A stale or apply-then-throw result
 leaves fresh repair independent of the expired owner token, so a later drain
 restores the projection from canonical SQL.
@@ -811,8 +816,9 @@ Check up to 100 active or disputed canonical claim IDs against the configured
 vector store without reading embedding values. `limit` accepts 1 through 100;
 `after` is the previous `next_after` cursor. Missing IDs receive one durable
 `reconcile` row and are rebuilt by the normal drain. The route requires
-`index:write`, remains organization-scoped, and returns checked, present,
-missing, queued-repair, and next-cursor counts.
+`index:write`, remains organization-scoped, and returns `checked`, `present`,
+`missing`, `repairs_queued`, and a nullable `next_after`. **Verification can
+write to the queue**; it checks presence, not vector freshness or relevance.
 
 ### `GET /v1/claims/:id/evidence`
 
@@ -1286,6 +1292,13 @@ separate fields. Extraction/enrichment code is implemented but remains
 reports `configured_error`. Production activation remains gated on the locked
 evaluation and real Cloudflare, VPS, and local-computer smoke evidence.
 
+Read `checks` and `capabilities` under `data` on `200`, or under `meta`
+on `503 NOT_READY`. `checks.enrichment_jobs.state` of `backlog` or
+`terminal_error` and `capabilities.background_repair: "stale"` are
+diagnostics, not by themselves reasons for a `503`. Check queue age and a
+fresh compile separately; [the VPS guide](../deployment/vps.md#diagnose-and-recover-semantic-retrieval)
+shows how to distinguish a backlog from an outage.
+
 When semantic retrieval is configured, readiness compares credential-free
 provider identity, model, immutable revision, dimensions, cosine metric, named
 role-aware preprocessing/unit normalization plus calibrated floor, and
@@ -1319,8 +1332,10 @@ makes no embedding-provider or vector-index network call. Before a dependency is
 used, `enabled` means locally initialized and fingerprint-compatible. A failed
 manual or background index attempt stores only a safe dependency timestamp in
 semantic metadata, increments only still-owned outbox attempts, and makes
-readiness fail locally. Only a later owned complete embed/upsert clears the
-observed failure; delete or retirement work cannot report recovery.
+readiness fail locally. Recovery requires an ownership-confirmed retry
+with no previously attempted rows still pending. A successful removal can
+clear vector-store failure evidence, but cannot prove embedder recovery;
+that requires an embed/upsert. A successful query alone clears neither.
 
 `capabilities.background_repair` is canonical scheduler evidence. `enabled`
 means a configured scheduler recorded a successful pass within its bounded
@@ -1337,29 +1352,85 @@ dependencies; an optional browser renderer is never a service-readiness gate.
 
 ## MCP surface
 
-The implemented `/mcp` endpoint exposes ten native wire tools, plus the nine
-[reference-server compatibility](#reference-memory-server-compatibility) names
-below, for nineteen tools in `tools/list`:
+<!-- MCP_INVENTORY_START -->
+`tools/list` returns **19 tools**: **10 native** and **9 compatibility**.
 
-- `titen_whoami`;
-- `titen_project_resolve`;
-- `titen_remember`;
-- `titen_consolidate`;
-- `titen_compile`;
-- `titen_feedback`;
-- `titen_checkpoint_save`;
-- `titen_checkpoint_get`;
-- `titen_lease_acquire`;
-- `titen_handoff`.
+Native Titen tools:
+
+- `titen_checkpoint_get`
+- `titen_checkpoint_save`
+- `titen_compile`
+- `titen_consolidate`
+- `titen_feedback`
+- `titen_handoff`
+- `titen_lease_acquire`
+- `titen_project_resolve`
+- `titen_remember`
+- `titen_whoami`
+
+Reference memory-server compatibility tools:
+
+- `add_observations`
+- `create_entities`
+- `create_relations`
+- `delete_entities`
+- `delete_observations`
+- `delete_relations`
+- `open_nodes`
+- `read_graph`
+- `search_nodes`
+<!-- MCP_INVENTORY_END -->
+
+### Verify a connection
+
+For Streamable HTTP, POST JSON-RPC to `/mcp` with `Content-Type: application/json`,
+`Accept: application/json, text/event-stream` and bearer authentication.
+Send `initialize` first, for example:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}
+```
+
+Expect `result.serverInfo.name` to be `titen`. Compare
+`result.serverInfo.version` with the **running package**, not the registry
+listing, deployment revision or `protocolVersion`. Use the negotiated
+`MCP-Protocol-Version` header on subsequent POSTs. Send each message separately:
+
+```jsonl
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"titen_whoami","arguments":{}}}
+```
+
+Expect `202` with no body for the notification. Compare `result.tools` with
+the inventory above, then verify the organization, principal, scopes and
+fences in the JSON inside `result.content[0].text`. Stdio uses one JSON
+message per line, no HTTP headers and no notification reply.
+
+For an isolated check, run `node scripts/check-mcp-release.mjs` from a
+checkout with Bun and dependencies installed. It sends these requests to
+the in-process HTTP handler with temporary SQLite credentials and checks:
+
+- no bearer credential → HTTP `401`;
+- valid key with `checkpoints:read` but no `mcp:call` → HTTP `403`;
+- `mcp:call` with `titen_project_resolve` and `{}` → HTTP `200`,
+  `result.isError: true` and `VALIDATION_ERROR` in the text content.
+  Supply `reference`; do not retry it as a network failure.
+
+An unknown method instead returns a top-level JSON-RPC `error`. Check
+HTTP status, then JSON-RPC `error`, then `result.isError` before consuming
+results. Never log authorization headers or raw tool payloads.
+
+### Tool authority
 
 Administrative key, membership, retention, and webhook-subscription operations
 are not enabled for ordinary agent profiles by default. MCP tools are stateless
 adapters over the same validated handlers as REST; restarting or disconnecting
-the MCP client loses no canonical state. Only `titen_checkpoint_get` is
-read-only. `titen_compile` persists a context run, and every other tool is also
-write-capable, so hosts can apply their native approval policy correctly. Server
-metadata uses the running build revision rather than a separately maintained MCP
-version. Every successful tool's text content serializes one stable
+the MCP client loses no canonical state. Of the native tools, only
+`titen_checkpoint_get` and `titen_whoami` are marked read-only.
+`titen_compile` persists a context run. Treat
+[`mcp:call`](../decisions/0007-mcp-call-tool-bundle-scope.md) as a write-capable
+bundle, not a read permission. Every successful native tool's text content serializes one stable
 `{ "data": ..., "meta"?: ... }` envelope. Tool schemas publish enforced enums,
 property descriptions, and `additionalProperties: false`; annotations remain
 conservative when a tool can mutate or is idempotent only with an optional key.
@@ -1380,11 +1451,9 @@ status of that tool call stays 200.
 
 ### Reference memory-server compatibility
 
-Titen also serves the nine tool names of
-`@modelcontextprotocol/server-memory` — `create_entities`, `create_relations`,
-`add_observations`, `delete_entities`, `delete_observations`,
-`delete_relations`, `read_graph`, `search_nodes`, `open_nodes` — with that
-server's argument shapes, response shapes, tool descriptions and annotations
+The compatibility tools in the [inventory](#mcp-surface) serve
+`@modelcontextprotocol/server-memory` with that server's argument shapes,
+response shapes, tool descriptions and annotations
 reproduced from its `src/memory/index.ts`. Each returns both the text content
 that server returns and the same object as `structuredContent`. The `titen_*`
 tools are unchanged; this is an addition, not a mode.

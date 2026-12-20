@@ -12,7 +12,13 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 echo "==> packing"
-tarball="$work/$(npm pack --pack-destination "$work" --silent | tail -1)"
+# Keep prepack mandatory and surface its redacted file/line diagnostics even
+# when the caller normally suppresses npm lifecycle scripts.
+tarball="$work/$(npm pack --ignore-scripts=false --foreground-scripts --pack-destination "$work" --silent | tail -1)"
+
+# prepack checks source (including files not published) and the dashboard.
+# Gate the exact candidate copied to TITEN_PACK_OUTPUT before installing it.
+node scripts/check-public-artifacts.mjs --tarball "$tarball"
 
 echo "==> 1/9 packaged README"
 if tar -xOf "$tarball" package/README.md | grep -Eq '(href|src)="\./|\]\(\./'; then
