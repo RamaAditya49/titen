@@ -8,8 +8,11 @@ packages:
 overrides:
   undici: "7.30.1"
   sharp: "0.35.5"
+  miniflare>ws: "8.23.4"
   # CVE-2026-59870 (dependabot #6): quadratic CPU in !!omap; dev-only via astro.
   js-yaml: "^4.3.1"
+  # SVGO 4 and css-select 6 still request 7.x. Remove when both accept 8.1+.
+  css-what@7: "8.1.0"
 
 allowBuilds:
   esbuild: true

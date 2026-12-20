@@ -26,6 +26,10 @@ The **CLI command is `titen`** regardless; see [Package name](#package-name).
 
 ## [Unreleased]
 
+### Security
+
+- Updated the dashboard and test toolchain to patched versions of Astro, Vite, `css-what`, `ws` and `semver`. These tools are not runtime dependencies of the published SDK.
+
 ## [0.10.15] — 2026-11-11
 
 schema 32
