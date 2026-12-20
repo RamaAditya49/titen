@@ -1,6 +1,9 @@
 name: Release
 
 on:
+  push:
+    branches: [main]
+    paths: [package.json]
   workflow_dispatch:
     inputs:
       version:
@@ -24,11 +27,38 @@ defaults:
     shell: bash
 
 env:
-  VERSION: ${{ inputs.version }}
+  VERSION: ${{ inputs.version || '' }}
 
 jobs:
+  candidate:
+    if: (github.event_name == 'push' || inputs.publish) && github.ref == 'refs/heads/main' && !github.event.repository.fork && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.select.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            old=$(gh api "repos/$GITHUB_REPOSITORY/contents/package.json?ref=$BEFORE" --jq .content | base64 -d | jq -er .version)
+            VERSION=$(jq -er .version package.json)
+            [[ "$VERSION" != "$old" ]] || exit 0
+          fi
+          [[ "$VERSION" =~ ^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
   preflight:
-    if: inputs.publish && github.ref == 'refs/heads/main' && !github.event.repository.fork && !github.event.repository.private
+    needs: candidate
+    if: needs.candidate.outputs.version != ''
+    env:
+      VERSION: ${{ needs.candidate.outputs.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -117,7 +147,9 @@ jobs:
 
   # No checkout, dependency installation or project scripts in publishing jobs.
   npm:
-    needs: preflight
+    needs: [candidate, preflight]
+    env:
+      VERSION: ${{ needs.candidate.outputs.version }}
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -148,6 +180,7 @@ jobs:
             --registry https://registry.npmjs.org --tag "$channel"
 
   github-release:
+    if: github.event_name == 'workflow_dispatch'
     needs: [preflight, npm]
     environment: release
     runs-on: ubuntu-24.04
@@ -174,6 +207,7 @@ jobs:
             --notes-file notes.md "${flags[@]}"
 
   ghcr:
+    if: github.event_name == 'workflow_dispatch'
     needs: [preflight, npm]
     environment: release
     runs-on: ubuntu-24.04

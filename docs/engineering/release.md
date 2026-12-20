@@ -13,7 +13,11 @@ That is npm's typosquat filter, not a name collision — `npm view titen` return
 fail at the registry after every local check has passed. The **CLI command is
 still `titen`**, because that comes from `bin`, not from the package name.
 
-**Merging does not publish.** A maintainer manually dispatches
+**A package version change on protected `main` automatically starts npm preflight.**
+The `release` environment still requires a maintainer to approve npm publication.
+This route does not publish GitHub Releases or GHCR images. For a coordinated
+release, dispatch before the automatic job is approved and cancel the automatic
+run first. A maintainer manually dispatches
 [Release](../../.github/workflows/release.yml) on protected `main`. After
 preflight and environment approval it publishes the verified npm tarball,
 an annotated Git tag and GitHub Release, and the tested GHCR image. It never
@@ -64,7 +68,7 @@ image tag. A stable cut uses npm `latest`, a regular GitHub Release and both
 `v…` and `latest` image tags. To graduate an RC, prepare a new reviewed
 release without the suffix. Never move `latest` to an RC.
 
-### Merging is not releasing
+### Ordinary merges do not change the package version
 
 Every merged issue fix lands on `main` under `## [Unreleased]` in
 [`CHANGELOG.md`](../../CHANGELOG.md). **`main` is always the truth; npm `latest`
@@ -73,7 +77,8 @@ is the last deliberate cut.** They are allowed to differ, and usually do.
 Every pull request declares `none`, `patch`, or `minor`, but ordinary pull
 requests never run `npm version`, edit `package.json#version`, create a tag, or
 add a released changelog heading. They add notable user-facing changes only to
-`Unreleased`. At release time, the maintainer chooses the highest impact in the
+`Unreleased`. Only a deliberate version change starts the automatic npm path.
+At release time, the maintainer chooses the highest impact in the
 batch, moves those entries under the dated version, and performs one bump.
 
 Publishing on every merge would burn permanent version numbers. Batch merges
