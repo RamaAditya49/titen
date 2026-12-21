@@ -1,4 +1,6 @@
 <h1 align="center">Titen</h1>
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-ramaaditya49-titen-0a5c5a43/badge.svg)](https://www.tensorblock.co/mcp/servers/github-ramaaditya49-titen-0a5c5a43)
+
 
 <p align="center">
   <strong>Agent memory that runs with no API key, no LLM, and no embedding provider.</strong><br>
